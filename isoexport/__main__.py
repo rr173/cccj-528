@@ -12,6 +12,16 @@ from .core import ExportError, export_batch
 
 
 def main(argv=None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # New transactional workspace CLI:
+    #   python -m isoexport workspace COMMAND ...
+    # A leading "workspace" (or common aliases) routes to the workspace CLI.
+    if raw_argv and raw_argv[0] in {"workspace", "ws", "batch"}:
+        from .workspace_cli import main as workspace_main
+
+        return workspace_main(raw_argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="python -m isoexport",
         description=(
