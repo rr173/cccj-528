@@ -19,6 +19,7 @@ We'll start out each example with the entire source code needed to run the examp
 * [Extracting data from an existing ISO](example-extracting-data-from-iso.md)
 * [Creating a bootable ISO (El Torito)](example-creating-bootable-iso.md)
 * [Creating an ISO with Rock Ridge](example-creating-rock-ridge-iso.md)
+* [Reading and writing zisofs-compressed files](example-zisofs-compression.md)
 * [Creating an ISO with Joliet](example-creating-joliet-iso.md)
 * [Creating an ISO with UDF](example-creating-udf-iso.md)
 * [Using a facade](example-using-facade.md)

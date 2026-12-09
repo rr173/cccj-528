@@ -74,6 +74,7 @@ _RR_SINGLE_INSTANCE_FIELDS = {
     b'RE': operator.attrgetter('re_record'),
     b'TF': operator.attrgetter('tf_record'),
     b'SF': operator.attrgetter('sf_record'),
+    b'ZF': operator.attrgetter('zf_record'),
 }
 
 
@@ -2274,6 +2275,129 @@ class RRSFRecord:
         raise pycdlibexception.PyCdlibInternalError('Invalid rr_version')
 
 
+class RRZFRecord:
+    """
+    A class that represents the Rock Ridge ZF record used by the zisofs
+    transparent compression extension (the Linux "zisofs" format, also
+    produced by mkzftree and genisoimage -z).
+
+    The record is 16 bytes total: the standard 4-byte SUSP header, a
+    2-byte algorithm identifier (the ASCII bytes ``pz`` for paged zlib),
+    two algorithm parameter bytes (the header size in 32-bit words and
+    the log2 of the uncompressed block size), and an 8-byte both-endian
+    32-bit uncompressed file size.
+    """
+    __slots__ = ('_initialized', 'algorithm', 'header_words',
+                 'block_shift', 'real_size')
+
+    LENGTH = 16
+    ALGORITHM_PZ = b'pz'
+
+    def __init__(self):
+        # type: () -> None
+        self.algorithm = b'pz'  # type: bytes
+        self.header_words = 4  # type: int
+        self.block_shift = 15  # type: int  # 2**15 == 32768 byte blocks
+        self.real_size = 0  # type: int
+        self._initialized = False
+
+    def parse(self, rrstr):
+        # type: (bytes) -> None
+        """
+        Parse a Rock Ridge ZF record out of a string.
+
+        Args:
+            rrstr: The string to parse the record out of (starting at the
+                SUSP signature).
+        Returns:
+            Nothing.
+        """
+        if self._initialized:
+            raise pycdlibexception.PyCdlibInternalError('ZF record already initialized')
+
+        (su_len, su_entry_version_unused) = struct.unpack_from('=BB', rrstr, 2)
+
+        if su_len != RRZFRecord.LENGTH:
+            raise pycdlibexception.PyCdlibInvalidISO(
+                'Invalid length on Rock Ridge ZF record (expected %d, got %d)'
+                % (RRZFRecord.LENGTH, su_len))
+        if len(rrstr) < RRZFRecord.LENGTH:
+            raise pycdlibexception.PyCdlibInvalidISO('Not enough bytes for Rock Ridge ZF record')
+
+        self.algorithm = rrstr[4:6]
+        self.header_words = rrstr[6]
+        self.block_shift = rrstr[7]
+        real_size_le, real_size_be = struct.unpack_from('<II', rrstr, 8)
+        if real_size_le != utils.swab_32bit(real_size_be):
+            raise pycdlibexception.PyCdlibInvalidISO(
+                'ZF real file size little-endian does not match big-endian')
+        self.real_size = real_size_le
+
+        if self.header_words < 4:
+            raise pycdlibexception.PyCdlibInvalidISO(
+                'Invalid ZF header size parameter %d (must be at least 4 words)'
+                % self.header_words)
+        if self.block_shift < 1 or self.block_shift > 30:
+            raise pycdlibexception.PyCdlibInvalidISO(
+                'Invalid ZF block size exponent %d' % self.block_shift)
+
+        self._initialized = True
+
+    def new(self, real_size, block_shift=15, header_words=4, algorithm=b'pz'):
+        # type: (int, int, int, bytes) -> None
+        """
+        Create a new Rock Ridge ZF record.
+
+        Args:
+            real_size: The uncompressed size of the file in bytes.
+            block_shift: log2 of the uncompressed zisofs block size.
+            header_words: Offset (in 32-bit words) from the start of the
+                compressed file data to the block pointer table.
+            algorithm: The two-byte compression algorithm identifier.
+        Returns:
+            Nothing.
+        """
+        if self._initialized:
+            raise pycdlibexception.PyCdlibInternalError('ZF record already initialized')
+        if not isinstance(real_size, int) or real_size < 0 or real_size > 0xffffffff:
+            raise pycdlibexception.PyCdlibInvalidInput('ZF real_size must be a 32-bit unsigned integer')
+        if not isinstance(block_shift, int) or not (1 <= block_shift <= 30):
+            raise pycdlibexception.PyCdlibInvalidInput('ZF block_shift must be between 1 and 30')
+        if not isinstance(header_words, int) or header_words < 4:
+            raise pycdlibexception.PyCdlibInvalidInput('ZF header_words must be at least 4')
+        if len(algorithm) != 2:
+            raise pycdlibexception.PyCdlibInvalidInput('ZF algorithm must be exactly 2 bytes')
+
+        self.real_size = real_size
+        self.block_shift = block_shift
+        self.header_words = header_words
+        self.algorithm = algorithm
+        self._initialized = True
+
+    def record(self):
+        # type: () -> bytes
+        """
+        Generate the on-disk bytes of this Rock Ridge ZF record.
+
+        Returns:
+            The 16-byte ZF SUSP record.
+        """
+        if not self._initialized:
+            raise pycdlibexception.PyCdlibInternalError('ZF record not initialized')
+
+        return (b'ZF' + struct.pack('=BB', RRZFRecord.LENGTH, SU_ENTRY_VERSION)
+                + self.algorithm
+                + struct.pack('=BB', self.header_words, self.block_shift)
+                + struct.pack('<I', self.real_size)
+                + struct.pack('>I', self.real_size))
+
+    @staticmethod
+    def length():
+        # type: () -> int
+        """Return the length of the Rock Ridge ZF record in bytes."""
+        return RRZFRecord.LENGTH
+
+
 class RRRERecord:
     """
     A class that represents a Rock Ridge Relocated Directory record.  This
@@ -2523,8 +2647,8 @@ class RockRidgeEntries:
     __slots__ = ('sp_record', 'rr_record', 'ce_record', 'px_record',
                  'er_record', 'es_records', 'pn_record', 'sl_records',
                  'nm_records', 'cl_record', 'pl_record', 'tf_record',
-                 'sf_record', 're_record', 'st_record', 'pd_records',
-                 'al_records')
+                 'sf_record', 'zf_record', 're_record', 'st_record',
+                 'pd_records', 'al_records')
 
     def __init__(self):
         # type: () -> None
@@ -2541,6 +2665,7 @@ class RockRidgeEntries:
         self.pl_record = None  # type: Optional[RRPLRecord]
         self.tf_record = None  # type: Optional[RRTFRecord]
         self.sf_record = None  # type: Optional[RRSFRecord]
+        self.zf_record = None  # type: Optional[RRZFRecord]
         self.re_record = None  # type: Optional[RRRERecord]
         self.st_record = None  # type: Optional[RRSTRecord]
         self.pd_records = []  # type: List[RRPDRecord]
@@ -2766,6 +2891,9 @@ class RockRidge:
                 entry_list.sf_record = RRSFRecord()
                 entry_list.sf_record.parse(recslice)
                 sf_record_length = len(recslice)
+            elif rtype == b'ZF':
+                entry_list.zf_record = RRZFRecord()
+                entry_list.zf_record.parse(recslice)
             elif rtype == b'AL':
                 new_al_record = RRALRecord()
                 new_al_record.parse(recslice)
@@ -2904,6 +3032,9 @@ class RockRidge:
 
         if entries.sf_record is not None:
             outlist.append(entries.sf_record.record())
+
+        if entries.zf_record is not None:
+            outlist.append(entries.zf_record.record())
 
         return outlist
 

@@ -24,6 +24,7 @@ import io
 import os
 import struct
 import sys
+import tempfile
 import time
 import warnings
 
@@ -39,6 +40,7 @@ from pycdlib import pycdlibio
 from pycdlib import rockridge
 from pycdlib import udf as udfmod
 from pycdlib import utils
+from pycdlib import zisofs as zisofsmod
 
 from typing import TYPE_CHECKING
 
@@ -85,6 +87,54 @@ def _check_d1_characters(name):
     """
     if name.translate(None, _ALLOWED_D1_BYTES):
         raise pycdlibexception.PyCdlibInvalidInput('ISO9660 filenames must consist of characters A-Z, 0-9, and _')
+
+
+def _normalize_zisofs_block_shift(zisofs_block_shift, zisofs_block_size):
+    # type: (Optional[int], Optional[int]) -> Optional[int]
+    """Resolve the zisofs block size argument into a log2 exponent.
+
+    ``zisofs_block_shift`` is the exponent (15 for 32 KiB);
+    ``zisofs_block_size`` is the block size in bytes and must be a power of
+    two.  At most one may be supplied.
+    """
+    if zisofs_block_size is not None:
+        if zisofs_block_shift is not None:
+            raise pycdlibexception.PyCdlibInvalidInput(
+                'Specify only one of zisofs_block_shift or zisofs_block_size')
+        if not isinstance(zisofs_block_size, int) or zisofs_block_size <= 0 or \
+                (zisofs_block_size & (zisofs_block_size - 1)) != 0:
+            raise pycdlibexception.PyCdlibInvalidInput(
+                'zisofs_block_size must be a positive power of two')
+        return zisofs_block_size.bit_length() - 1
+    return zisofs_block_shift
+
+
+def _normalize_zisofs_option(zisofs, compress, compression):
+    # type: (bool, bool, Optional[object]) -> bool
+    """
+    Normalize the various per-file compression selection spellings accepted
+    by add_file/add_fp into a single zisofs boolean.
+
+    The primary spelling is ``zisofs=True``; ``compress=True`` and
+    ``compression='zisofs'`` (or ``True``) are accepted as aliases.
+    """
+    enabled = bool(zisofs) or bool(compress)
+    if compression is not None:
+        if isinstance(compression, bool):
+            enabled = enabled or compression
+        elif isinstance(compression, str):
+            if compression.lower() in ('zisofs', 'zisofs-v1', 'ziso', 'zf'):
+                enabled = True
+            elif compression.lower() in ('none', 'plain', 'off', ''):
+                pass
+            else:
+                raise pycdlibexception.PyCdlibInvalidInput(
+                    'Unknown compression choice %r; only "zisofs" is supported'
+                    % (compression,))
+        else:
+            raise pycdlibexception.PyCdlibInvalidInput(
+                'compression must be a string or boolean, got %r' % (type(compression),))
+    return enabled
 
 
 def _split_iso9660_filename(fullname):
@@ -626,7 +676,8 @@ class PyCdlib:
                  'udf_boots', 'udf_logical_volume_integrity_terminator',
                  'udf_root', 'udf_file_set', 'udf_file_set_terminator',
                  'logical_block_size', '_dir_alignment_blocks',
-                 '_udf_middle_anchor_blocks', '_joliet_long')
+                 '_udf_middle_anchor_blocks', '_joliet_long',
+                 '_zisofs_spool_fps')
 
     def _initialize(self):
         # type: () -> None
@@ -681,6 +732,10 @@ class PyCdlib:
         self._dir_alignment_blocks = 0
         self._udf_middle_anchor_blocks = 0
         self.interchange_level = 1  # type: int
+        # Temporary spool file objects holding zisofs blobs produced by
+        # add_file/add_fp(zisofs=True); they back the corresponding Inodes
+        # until close() re-initializes the object.
+        self._zisofs_spool_fps = []  # type: List[BinaryIO]
 
     def _parse_volume_descriptors(self):
         # type: () -> None
@@ -2986,6 +3041,18 @@ class PyCdlib:
         if found_record.inode is None:
             raise pycdlibexception.PyCdlibInvalidInput('Cannot write out a file without data')
 
+        zf_record = zisofsmod.zf_record_for(getattr(found_record, 'rock_ridge', None))
+        if zf_record is not None:
+            # The directory record describes a zisofs v1 compressed file;
+            # transparently decompress the blocks as they are copied out.
+            zreader = zisofsmod.ZisofsReader.for_inode(
+                found_record.inode, self.logical_block_size, zf_record)
+            try:
+                zreader.copy_to(outfp, blocksize)
+            finally:
+                zreader.close()
+            return
+
         # Walk the multi-extent data_continuation chain.  Each chunk reads
         # rec.data_length bytes starting at its slice within the inode --
         # this covers both the parse-mode case (each chunk has its own
@@ -3610,8 +3677,9 @@ class PyCdlib:
 
     def _add_hard_link_to_inode(self, data_ino, length, file_mode,
                                 boot_catalog_old, creation_time,
-                                data_extent_offset_blocks=0, **kwargs):
-        # type: (Optional[inode.Inode], int, int, bool, Optional[float], int, Optional[str]) -> int
+                                data_extent_offset_blocks=0, zf_info=None,
+                                **kwargs):
+        # type: (Optional[inode.Inode], int, int, bool, Optional[float], int, Optional[Tuple[int, int]], **Any) -> int
         """
         Add a hard link to the ISO.  Hard links are alternate names for the
         same file contents that don't take up any additional space on the ISO.
@@ -3695,6 +3763,26 @@ class PyCdlib:
                              time.time(), creation_time)
             new_rec.data_extent_offset = data_extent_offset_blocks
 
+            if zf_info is not None and iso_new_path is not None and \
+                    data_extent_offset_blocks == 0:
+                # Attach the zisofs ZF SUSP record to the freshly built Rock
+                # Ridge entry and account for its 16 bytes in the directory
+                # record length so the DR length field matches the bytes
+                # emitted by record().
+                zf_real_size, zf_block_shift = zf_info
+                zf_record = rockridge.RRZFRecord()
+                zf_record.new(real_size=zf_real_size,
+                              block_shift=zf_block_shift)
+                if new_rec.rock_ridge is None:
+                    raise pycdlibexception.PyCdlibInternalError(
+                        'Rock Ridge record missing while adding zisofs ZF entry')
+                new_rec.rock_ridge.dr_entries.zf_record = zf_record
+                new_rec.dr_len += rockridge.RRZFRecord.length()
+                if new_rec.dr_len > rockridge.ALLOWED_DR_SIZE:
+                    raise pycdlibexception.PyCdlibInvalidInput(
+                        'Rock Ridge directory record is too large to add the '
+                        'zisofs ZF record; shorten the Rock Ridge name')
+
             # Only the continuation chunks of a multi-extent file share the
             # name of the record before them; the first chunk of any file
             # must have a name that is not yet in use.
@@ -3748,8 +3836,9 @@ class PyCdlib:
         return num_bytes_to_add
 
     def _add_hard_link_chunks(self, data_ino, length, file_mode,
-                              boot_catalog_old, creation_time, **kwargs):
-        # type: (Optional[inode.Inode], int, int, bool, Optional[float], Optional[str]) -> int
+                              boot_catalog_old, creation_time, zf_info=None,
+                              **kwargs):
+        # type: (Optional[inode.Inode], int, int, bool, Optional[float], Optional[Tuple[int, int]], **Any) -> int
         """
         Add a hard link to the ISO, splitting it into multi-extent chunks when
         the new path is on the ISO9660 or Joliet filesystem and the data is
@@ -3763,6 +3852,8 @@ class PyCdlib:
             file_mode: The file mode of the old record to link against.
             boot_catalog_old: Whether this is a link to an old boot catalog.
             creation_time: Optional creation time for the new link.
+            zf_info: Optional ``(uncompressed_length, block_shift)`` tuple for
+                a zisofs file; only attached to the first (single) chunk.
             kwargs: Exactly one of iso_new_path, joliet_new_path, or
                 udf_new_path, plus rr_name for a Rock Ridge iso_new_path.
         Returns:
@@ -3771,7 +3862,7 @@ class PyCdlib:
         if kwargs.get('udf_new_path') is not None:
             return self._add_hard_link_to_inode(data_ino, length, file_mode,
                                                 boot_catalog_old, creation_time,
-                                                0, **kwargs)
+                                                0, zf_info=zf_info, **kwargs)
 
         # The maximum length representable in a single ISO9660 directory
         # record (taken from xorriso).  Files larger than this are split
@@ -3790,11 +3881,16 @@ class PyCdlib:
         done = False
         while not done:
             thislen = min(left, single_chunk_length)
+            # A zisofs ZF record describes the whole compressed file and is
+            # only valid on the first directory record of the (single-extent
+            # in the supported scope) file.
+            chunk_zf_info = zf_info if chunk_offset_blocks == 0 else None
             num_bytes_to_add += self._add_hard_link_to_inode(data_ino, thislen,
                                                              file_mode,
                                                              boot_catalog_old,
                                                              creation_time,
                                                              chunk_offset_blocks,
+                                                             zf_info=chunk_zf_info,
                                                              **kwargs)
             left -= thislen
             chunk_offset_blocks += thislen // self.logical_block_size
@@ -3805,8 +3901,8 @@ class PyCdlib:
 
     def _add_fp(self, fp, length, manage_fp, iso_path, rr_name,
                 joliet_path, udf_path, file_mode, eltorito_catalog,
-                creation_time):
-        # type: (Optional[Union[BinaryIO, str]], int, bool, Optional[str], Optional[str], Optional[str], Optional[str], Optional[int], bool, Optional[float]) -> int
+                creation_time, zisofs=False, zisofs_block_shift=None):
+        # type: (Optional[Union[BinaryIO, str]], int, bool, Optional[str], Optional[str], Optional[str], Optional[str], Optional[int], bool, Optional[float], bool, Optional[int]) -> int
         """
         An internal method to add a file to the ISO.  If the ISO contains Rock
         Ridge, then a Rock Ridge name must be provided.  If the ISO contains
@@ -3831,6 +3927,12 @@ class PyCdlib:
                 default), the permissions from the original file are used.
             eltorito_catalog: Whether this entry represents an El Torito Boot
                 Catalog.
+            zisofs: If True, compress the file contents into a zisofs v1
+                compressed file (with a ZF Rock Ridge record) on the ISO.
+                Requires a Rock Ridge ISO and an iso_path with rr_name.  The
+                same image may mix compressed and uncompressed files.
+            zisofs_block_shift: log2 of the zisofs uncompressed block size;
+                defaults to 15 (32 KiB blocks).
         Returns:
             The number of bytes to add to the descriptors.
         """
@@ -3866,31 +3968,92 @@ class PyCdlib:
 
         self._check_new_paths(iso_path, joliet_path, udf_path)
 
+        # zf_info is non-None only for a zisofs-compressed ISO9660/Rock Ridge
+        # file; it carries (uncompressed_length, block_shift) and is attached
+        # to the first directory record's ZF SUSP entry.
+        zf_info = None  # type: Optional[Tuple[int, int]]
+        record_length = length
+
         # Single Inode covering the whole file.  Every view (ISO9660 chunks,
         # Joliet chunks, and UDF) links to this same Inode; see
         # _add_hard_link_chunks for how the ISO9660 / Joliet views are split.
         ino = None
-        if fp is not None:
+        if zisofs:
+            if not self.rock_ridge:
+                raise pycdlibexception.PyCdlibInvalidInput(
+                    'zisofs compression requires a Rock Ridge ISO; create the '
+                    'ISO with rock_ridge set')
+            if not iso_path:
+                raise pycdlibexception.PyCdlibInvalidInput(
+                    'zisofs compression is only supported for an iso_path '
+                    '(Rock Ridge) destination')
+            block_shift = zisofs_block_shift
+            if block_shift is None:
+                block_shift = zisofsmod.DEFAULT_BLOCK_SHIFT
+            if not isinstance(block_shift, int) or not (1 <= block_shift <= 30):
+                raise pycdlibexception.PyCdlibInvalidInput(
+                    'zisofs_block_shift must be an integer between 1 and 30')
+
+            # Compress the raw contents into a zisofs v1 blob spooled to a
+            # temporary file so that even large inputs do not have to live in
+            # memory.  The Inode below backs the blob; the directory record
+            # data length is the compressed blob length, while the ZF record
+            # carries the original uncompressed length.
+            if isinstance(fp, str):
+                src_fp = open(fp, 'rb')  # pylint: disable=consider-using-with
+                own_src = True
+            else:
+                src_fp = fp
+                own_src = False
+                try:
+                    src_fp.seek(0)
+                except (AttributeError, io.UnsupportedOperation, OSError):
+                    pass
+
+            spool_fp = tempfile.TemporaryFile(mode='w+b')  # pylint: disable=consider-using-with
+            try:
+                blob_length = zisofsmod.write_zisofs_blob(
+                    src_fp, length, spool_fp, block_shift=block_shift)
+            except Exception:
+                spool_fp.close()
+                if own_src:
+                    src_fp.close()
+                raise
+            finally:
+                if own_src:
+                    src_fp.close()
+
+            spool_fp.seek(0)
+            self._zisofs_spool_fps.append(spool_fp)
+            zf_info = (length, block_shift)
+            record_length = blob_length
+
+            ino = inode.Inode()
+            ino.new(blob_length, spool_fp, False, 0)
+        elif fp is not None:
             ino = inode.Inode()
             ino.new(length, fp, manage_fp, 0)
 
-        num_bytes_to_add = length
+        num_bytes_to_add = record_length
 
         if iso_path:
-            num_bytes_to_add += self._add_hard_link_chunks(ino, length, fmode,
+            num_bytes_to_add += self._add_hard_link_chunks(ino, record_length, fmode,
                                                            eltorito_catalog,
                                                            creation_time,
+                                                           zf_info=zf_info,
                                                            iso_new_path=iso_path,
                                                            rr_name=rr_name)
 
         if joliet_path:
-            num_bytes_to_add += self._add_hard_link_chunks(ino, length, fmode,
+            # zisofs is a Rock Ridge (ZF) extension; Joliet/UDF views always
+            # store the same bytes uncompressed-as-seen by their own records.
+            num_bytes_to_add += self._add_hard_link_chunks(ino, record_length, fmode,
                                                            eltorito_catalog,
                                                            creation_time,
                                                            joliet_new_path=joliet_path)
 
         if udf_path:
-            num_bytes_to_add += self._add_hard_link_chunks(ino, length, fmode,
+            num_bytes_to_add += self._add_hard_link_chunks(ino, record_length, fmode,
                                                            eltorito_catalog,
                                                            creation_time,
                                                            udf_new_path=udf_path)
@@ -5129,8 +5292,10 @@ class PyCdlib:
         self._write_fp(outfp, blocksize, progress_cb, progress_opaque)
 
     def add_fp(self, fp, length, iso_path=None, rr_name=None, joliet_path=None,
-               file_mode=None, udf_path=None, creation_time=None):
-        # type: (BinaryIO, int, Optional[str], Optional[str], Optional[str], Optional[int], Optional[str], Optional[float]) -> None
+               file_mode=None, udf_path=None, creation_time=None,
+               zisofs=False, zisofs_block_shift=None, compress=False,
+               compression=None, zisofs_block_size=None):
+        # type: (BinaryIO, int, Optional[str], Optional[str], Optional[str], Optional[int], Optional[str], Optional[float], bool, Optional[int], bool, Optional[object], Optional[int]) -> None
         """
         Add a file to the ISO.  If the ISO is a Rock Ridge one, then a Rock
         Ridge name must also be provided.  If the ISO is a Joliet one, then a
@@ -5157,6 +5322,14 @@ class PyCdlib:
                 creation-time field, so when supplied this value
                 requires that at least one of iso_path (with Rock
                 Ridge enabled) or udf_path is also supplied.
+            zisofs: If True, store the file as a zisofs v1 compressed file
+                (32 KiB blocks by default) with a ZF Rock Ridge record, so
+                zisofs-aware readers transparently read the original bytes.
+                Requires a Rock Ridge ISO plus iso_path/rr_name.  Files added
+                without this flag are stored uncompressed; the two kinds may
+                be mixed freely on the same image.
+            zisofs_block_shift: log2 of the zisofs block size (default 15,
+                i.e. 32 KiB).
         Returns:
             Nothing.
         """
@@ -5170,15 +5343,22 @@ class PyCdlib:
             raise pycdlibexception.PyCdlibInvalidInput(
                 'creation_time can only be stored on a Rock Ridge iso_path or a udf_path')
 
+        zisofs = _normalize_zisofs_option(zisofs, compress, compression)
+        zisofs_block_shift = _normalize_zisofs_block_shift(
+            zisofs_block_shift, zisofs_block_size)
+
         num_bytes_to_add = self._add_fp(fp, length, False, iso_path, rr_name,
                                         joliet_path, udf_path, file_mode, False,
-                                        creation_time)
+                                        creation_time, zisofs=zisofs,
+                                        zisofs_block_shift=zisofs_block_shift)
 
         self._finish_add(0, num_bytes_to_add)
 
     def add_file(self, filename, iso_path=None, rr_name=None, joliet_path=None,
-                 file_mode=None, udf_path=None, creation_time=None):
-        # type: (str, Optional[str], Optional[str], Optional[str], Optional[int], Optional[str], Optional[float]) -> None
+                 file_mode=None, udf_path=None, creation_time=None,
+                 zisofs=False, zisofs_block_shift=None, compress=False,
+                 compression=None, zisofs_block_size=None):
+        # type: (str, Optional[str], Optional[str], Optional[str], Optional[int], Optional[str], Optional[float], bool, Optional[int], bool, Optional[object], Optional[int]) -> None
         """
         Add a file to the ISO.  If the ISO is a Rock Ridge one, then a Rock
         Ridge name must also be provided.  If the ISO is a Joliet one, then a
@@ -5196,6 +5376,14 @@ class PyCdlib:
             udf_path: The UDF absolute path to the file destination on the ISO.
             creation_time: Optional creation time, in seconds since the epoch.
                 See :meth:`add_fp` for storage rules.
+            zisofs: If True, compress the file with the zisofs v1 format
+                (ZF Rock Ridge record, 32 KiB blocks by default).  The
+                resulting image is readable by zisofs-aware Rock Ridge
+                readers (Linux isofs, libisofs/xorriso, mkzftree, and
+                PyCdlib itself).  Requires a Rock Ridge ISO plus
+                iso_path/rr_name.  Per-file selection allows compressed and
+                plain files on the same image.
+            zisofs_block_shift: log2 of the zisofs block size (default 15).
         Returns:
             Nothing.
         """
@@ -5206,12 +5394,48 @@ class PyCdlib:
             raise pycdlibexception.PyCdlibInvalidInput(
                 'creation_time can only be stored on a Rock Ridge iso_path or a udf_path')
 
+        zisofs = _normalize_zisofs_option(zisofs, compress, compression)
+        zisofs_block_shift = _normalize_zisofs_block_shift(
+            zisofs_block_shift, zisofs_block_size)
+
         num_bytes_to_add = self._add_fp(filename, os.stat(filename).st_size,
                                         True, iso_path, rr_name, joliet_path,
                                         udf_path, file_mode, False,
-                                        creation_time)
+                                        creation_time, zisofs=zisofs,
+                                        zisofs_block_shift=zisofs_block_shift)
 
         self._finish_add(0, num_bytes_to_add)
+
+    def add_zisofs_file(self, filename, iso_path=None, rr_name=None,
+                         file_mode=None, creation_time=None,
+                         zisofs_block_shift=None):
+        # type: (str, Optional[str], Optional[str], Optional[int], Optional[float], Optional[int]) -> None
+        """
+        Add a local file to the ISO as a zisofs v1 compressed file.
+
+        This is a convenience wrapper around :meth:`add_file` with
+        ``zisofs=True``.  The ISO must have been created with Rock Ridge and
+        both ``iso_path`` and ``rr_name`` must be supplied.
+        """
+        self.add_file(filename, iso_path=iso_path, rr_name=rr_name,
+                      file_mode=file_mode, creation_time=creation_time,
+                      zisofs=True, zisofs_block_shift=zisofs_block_shift)
+
+    def add_zisofs_fp(self, fp, length, iso_path=None, rr_name=None,
+                      file_mode=None, creation_time=None,
+                      zisofs_block_shift=None):
+        # type: (BinaryIO, int, Optional[str], Optional[str], Optional[int], Optional[float], Optional[int]) -> None
+        """
+        Add an open binary file object to the ISO as a zisofs v1 compressed
+        file.  Convenience wrapper around :meth:`add_fp` with ``zisofs=True``.
+        """
+        self.add_fp(fp, length, iso_path=iso_path, rr_name=rr_name,
+                    file_mode=file_mode, creation_time=creation_time,
+                    zisofs=True, zisofs_block_shift=zisofs_block_shift)
+
+    # Alternative method names for the zisofs-specific entry points.
+    add_file_zisofs = add_zisofs_file
+    add_fp_zisofs = add_zisofs_fp
 
     def modify_file_in_place(self, fp, length, iso_path=None, rr_name=None,  # pylint: disable=unused-argument
                              joliet_path=None, udf_path=None, rr_path=None):
@@ -5619,10 +5843,20 @@ class PyCdlib:
         # Above we checked to make sure we got at least one old path, so we
         # don't need to worry about the else situation here.
 
+        # If the old ISO/Rock Ridge record is zisofs-compressed, the new ISO
+        # name links to the same compressed inode and therefore needs its
+        # own ZF record so readers decompress it.  The attach logic only adds
+        # ZF on an iso_new_path Rock Ridge record.
+        link_zf = zisofsmod.zf_record_for(getattr(old_rec, 'rock_ridge', None))
+        zf_info = None  # type: Optional[Tuple[int, int]]
+        if link_zf is not None:
+            zf_info = (link_zf.real_size, link_zf.block_shift)
+
         num_bytes_to_add = self._add_hard_link_chunks(old_rec.inode,
                                                       old_rec.get_data_length(),
                                                       fmode, boot_catalog_old,
                                                       creation_time,
+                                                      zf_info=zf_info,
                                                       **kwargs)
 
         self._finish_add(0, num_bytes_to_add)
@@ -7134,6 +7368,12 @@ class PyCdlib:
         if rec.inode is None:
             raise pycdlibexception.PyCdlibInvalidInput('File has no data')
 
+        zf_record = zisofsmod.zf_record_for(getattr(rec, 'rock_ridge', None))
+        if zf_record is not None:
+            zreader = zisofsmod.ZisofsReader.for_inode(
+                rec.inode, self.logical_block_size, zf_record)
+            return zisofsmod.ZisofsIO(zreader)
+
         return pycdlibio.PyCdlibIO(rec.inode, self.logical_block_size)
 
     def has_rock_ridge(self):
@@ -7297,5 +7537,11 @@ class PyCdlib:
 
         if self._managing_fp:
             self._cdfp.close()
+
+        for spool_fp in getattr(self, '_zisofs_spool_fps', []):
+            try:
+                spool_fp.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
 
         self._initialize()

@@ -43,3 +43,21 @@ class PyCdlibInvalidISO(PyCdlibException):
     def __init__(self, msg):
         # type: (str) -> None
         PyCdlibException.__init__(self, msg)
+
+
+class PyCdlibZisofsError(PyCdlibInvalidISO):
+    """The zisofs (ZF) compressed data or metadata is invalid/corrupt.
+
+    This is a subclass of :class:`PyCdlibInvalidISO`, so code that only
+    catches invalid-ISO errors still handles zisofs damage; the distinct
+    type lets callers and tests distinguish zisofs format failures from
+    other ISO parsing problems.
+    """
+    def __init__(self, msg):
+        # type: (str) -> None
+        PyCdlibInvalidISO.__init__(self, msg)
+
+
+# Convenience aliases for the same distinguishable zisofs format error.
+PyCdlibZisofsInvalidISO = PyCdlibZisofsError
+ZisofsError = PyCdlibZisofsError
